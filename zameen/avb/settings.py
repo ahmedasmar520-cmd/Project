@@ -15,7 +15,7 @@ NEWSPIDER_MODULE = "avb.spiders"
 ADDONS = {}
 
 
-# Crawl responsibly by identifying yourself (and your website) on the user-agent
+# Crawl responsibly by identifying yourself on the user-agent
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -75,7 +75,7 @@ ITEM_PIPELINES = {
 }
 
 PARQUET_OUTPUT_DIR = "."
-PARQUET_BATCH_SIZE = 50
+PARQUET_BATCH_SIZE = 500
 SQLITE_DB_PATH = "avb.db"
 AUTO_EXPORT_SQLITE = False
 
@@ -93,7 +93,7 @@ AUTOTHROTTLE_TARGET_CONCURRENCY = 1.0
 AUTOTHROTTLE_DEBUG = False
 
 # Enable and configure HTTP caching (disabled by default)
-# See https://docs.scrapy.org/en/latest/topics/downloader-middleware.html#httpcache-middleware-settings
+# See https://docs.scrapy.org/en/latest/topics/downloader-middleware.html
 #HTTPCACHE_ENABLED = True
 #HTTPCACHE_EXPIRATION_SECS = 0
 #HTTPCACHE_DIR = "httpcache"

@@ -9,17 +9,12 @@ from typing import Any
 import pyarrow.parquet as pq
 from sqlalchemy.orm import Session
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
+if __package__ in (None, ""):
+    _PROJECT_ROOT = Path(__file__).resolve().parents[1]
+    if str(_PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(_PROJECT_ROOT))
 
-from avb.models import (  # noqa: E402
-    get_engine,
-    init_db,
-    insert_apartment_price,
-    upsert_apartment,
-    upsert_community,
-)
+from avb.models import SQLiteItemWriter, get_engine, init_db  # noqa: E402
 
 
 def _clean_value(value: Any) -> Any:
@@ -39,13 +34,13 @@ def load_parquet_to_sqlite(
     db_path: str | Path = "avb.db",
     batch_size: int = 500,
 ) -> int:
-    """Load scraped Parquet rows once into the 3NF SQLite3 database."""
+    """Stream Parquet batches into the 3NF SQLite3 database."""
     src = Path(parquet_path)
     if not src.exists():
         raise FileNotFoundError(f"Parquet file not found: {src}")
 
-    rows = pq.read_table(src).to_pylist()
-    if not rows:
+    parquet_file = pq.ParquetFile(src)
+    if parquet_file.metadata.num_rows == 0:
         return 0
 
     db_str = str(db_path)
@@ -58,73 +53,12 @@ def load_parquet_to_sqlite(
     inserted = 0
     try:
         with Session(engine) as session:
-            for idx, raw in enumerate(rows, start=1):
-                data = _clean_dict(raw)
-
-                community_id = upsert_community(
-                    session,
-                    {
-                        "externalCommunityId": data.get("externalCommunityId"),
-                        "communityName": data.get("communityName"),
-                        "address": data.get("address"),
-                        "city": data.get("city"),
-                        "state": data.get("state"),
-                        "zipCode": data.get("zipCode"),
-                        "latitude": data.get("latitude"),
-                        "longitude": data.get("longitude"),
-                        "phone": data.get("phone"),
-                        "email": data.get("email"),
-                        "rating": data.get("rating"),
-                        "totalReviews": data.get("totalReviews"),
-                        "communityFeatures": data.get("communityFeatures"),
-                        "petPolicy": data.get("petPolicy"),
-                        "totalApartments": data.get("totalApartments"),
-                    },
-                )
-
-                apartment_id = upsert_apartment(
-                    session,
-                    {
-                        "communityId": community_id,
-                        "externalUnitId": data.get("externalUnitId"),
-                        "apartmentNumber": data.get("apartmentNumber"),
-                        "floorNumber": data.get("floorNumber"),
-                        "floorPlanName": data.get("floorPlanName"),
-                        "unitStatus": data.get("unitStatus"),
-                        "furnishStatus": data.get("furnishStatus"),
-                        "availableDate": data.get("availableDate"),
-                        "virtualTourUrl": data.get("virtualTourUrl"),
-                        "bedrooms": data.get("bedrooms"),
-                        "bathrooms": data.get("bathrooms"),
-                        "squareFeet": data.get("squareFeet"),
-                        "amenities": data.get("amenities"),
-                        "apartmentUrl": data.get("apartmentUrl"),
-                    },
-                )
-
-                insert_apartment_price(
-                    session,
-                    {
-                        "apartmentId": apartment_id,
-                        "moveInDate": data.get("moveInDate"),
-                        "leaseTermMonths": data.get("leaseTermMonths"),
-                        "baseRent": data.get("baseRent"),
-                        "discountAmount": data.get("discountAmount"),
-                        "netEffectiveRent": data.get("netEffectiveRent"),
-                        "totalMonthlyPrice": data.get("totalMonthlyPrice"),
-                        "furnishedRent": data.get("furnishedRent"),
-                        "isFurnishedAvailable": bool(
-                            data.get("isFurnishedAvailable", False)
-                        ),
-                        "activePromotions": data.get("activePromotions"),
-                    },
-                )
-
-                inserted += 1
-                if idx % batch_size == 0:
-                    session.commit()
-
-            session.commit()
+            writer = SQLiteItemWriter(session, batch_size=batch_size)
+            for batch in parquet_file.iter_batches(batch_size=batch_size):
+                for raw in batch.to_pylist():
+                    writer.add_item(_clean_dict(raw))
+                    inserted += 1
+            writer.flush()
     finally:
         engine.dispose()
 

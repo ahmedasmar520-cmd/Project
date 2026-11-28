@@ -27,6 +27,15 @@ jobs:
       - name: Run California AVB spider (Parquet only)
         run: python zameen/avb/spiders/avb.py
 
+      - name: Upload Parquet artifact (90-day backup)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: avb-california-parquet-${{ github.run_number }}
+          path: zameen/avb_*.parquet
+          retention-days: 90
+          if-no-files-found: warn
+
       - name: Push Parquet file to data branch
         if: always()
         run: |
@@ -61,12 +70,3 @@ jobs:
           fi
           git commit -m "data: add daily California parquet ($(date -u +%Y-%m-%d))"
           git push origin data
-
-      - name: Upload Parquet artifact (90-day backup)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: avb-california-parquet-${{ github.run_number }}
-          path: zameen/avb_*.parquet
-          retention-days: 90
-          if-no-files-found: warn

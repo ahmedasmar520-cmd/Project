@@ -279,3 +279,96 @@ def upsert_apartment(session: Session, values: dict[str, Any]) -> int:
 def insert_apartment_price(session: Session, values: dict[str, Any]) -> None:
     """Insert a new apartment price record (insert-only, never updates)."""
     session.execute(insert(ApartmentPrice).values(**values))
+
+
+class SQLiteItemWriter:
+    """Batched 3NF SQLite writer caching community and apartment row IDs."""
+
+    def __init__(self, session: Session, batch_size: int = 500) -> None:
+        self.session = session
+        self.batch_size = max(1, batch_size)
+        self._community_cache: dict[tuple[str, str, str, str], int] = {}
+        self._apartment_cache: dict[tuple[int, str], int] = {}
+        self._price_buffer: list[dict[str, Any]] = []
+
+    def add_item(self, data: dict[str, Any]) -> None:
+        """Upsert community/apartment once per key and buffer price row."""
+        comm_key = (
+            str(data.get("communityName") or ""),
+            str(data.get("city") or ""),
+            str(data.get("state") or ""),
+            str(data.get("zipCode") or ""),
+        )
+        community_id = self._community_cache.get(comm_key)
+        if community_id is None:
+            community_id = upsert_community(
+                self.session,
+                {
+                    "externalCommunityId": data.get("externalCommunityId"),
+                    "communityName": data.get("communityName"),
+                    "address": data.get("address"),
+                    "city": data.get("city"),
+                    "state": data.get("state"),
+                    "zipCode": data.get("zipCode"),
+                    "latitude": data.get("latitude"),
+                    "longitude": data.get("longitude"),
+                    "phone": data.get("phone"),
+                    "email": data.get("email"),
+                    "rating": data.get("rating"),
+                    "totalReviews": data.get("totalReviews"),
+                    "communityFeatures": data.get("communityFeatures"),
+                    "petPolicy": data.get("petPolicy"),
+                    "totalApartments": data.get("totalApartments"),
+                },
+            )
+            self._community_cache[comm_key] = community_id
+
+        apt_key = (community_id, str(data.get("apartmentNumber") or ""))
+        apartment_id = self._apartment_cache.get(apt_key)
+        if apartment_id is None:
+            apartment_id = upsert_apartment(
+                self.session,
+                {
+                    "communityId": community_id,
+                    "externalUnitId": data.get("externalUnitId"),
+                    "apartmentNumber": data.get("apartmentNumber"),
+                    "floorNumber": data.get("floorNumber"),
+                    "floorPlanName": data.get("floorPlanName"),
+                    "unitStatus": data.get("unitStatus"),
+                    "furnishStatus": data.get("furnishStatus"),
+                    "availableDate": data.get("availableDate"),
+                    "virtualTourUrl": data.get("virtualTourUrl"),
+                    "bedrooms": data.get("bedrooms"),
+                    "bathrooms": data.get("bathrooms"),
+                    "squareFeet": data.get("squareFeet"),
+                    "amenities": data.get("amenities"),
+                    "apartmentUrl": data.get("apartmentUrl"),
+                },
+            )
+            self._apartment_cache[apt_key] = apartment_id
+
+        self._price_buffer.append(
+            {
+                "apartmentId": apartment_id,
+                "moveInDate": data.get("moveInDate"),
+                "leaseTermMonths": data.get("leaseTermMonths"),
+                "baseRent": data.get("baseRent"),
+                "discountAmount": data.get("discountAmount"),
+                "netEffectiveRent": data.get("netEffectiveRent"),
+                "totalMonthlyPrice": data.get("totalMonthlyPrice"),
+                "furnishedRent": data.get("furnishedRent"),
+                "isFurnishedAvailable": bool(
+                    data.get("isFurnishedAvailable", False)
+                ),
+                "activePromotions": data.get("activePromotions"),
+            }
+        )
+        if len(self._price_buffer) >= self.batch_size:
+            self.flush()
+
+    def flush(self) -> None:
+        """Bulk-insert buffered prices and commit the transaction."""
+        if self._price_buffer:
+            self.session.execute(insert(ApartmentPrice), self._price_buffer)
+            self._price_buffer.clear()
+        self.session.commit()

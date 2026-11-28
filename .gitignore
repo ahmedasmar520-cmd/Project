@@ -30,6 +30,7 @@ httpcache/
 *.csv
 *.json
 *.log
+*.zip
 
 # Environment variables
 .env
