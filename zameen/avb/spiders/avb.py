@@ -1,5 +1,9 @@
 import json
+import os
 import re
+import sys
+from pathlib import Path
+
 import scrapy
 
 
@@ -241,3 +245,20 @@ class ApartmentSpider(scrapy.Spider):
                     "isFurnishedAvailable": bool(furnished_price),
                     "activePromotions": promo_text,
                 }
+
+
+if __name__ == "__main__":
+    from scrapy.crawler import CrawlerProcess
+    from scrapy.utils.project import get_project_settings
+
+    project_root = Path(__file__).resolve().parents[2]
+    if str(project_root) not in sys.path:
+        sys.path.insert(0, str(project_root))
+    os.chdir(project_root)
+    os.environ.setdefault("SCRAPY_SETTINGS_MODULE", "avb.settings")
+
+    settings = get_project_settings()
+    settings.set("CLOSESPIDER_TIMEOUT", 300)
+    process = CrawlerProcess(settings)
+    process.crawl(ApartmentSpider)
+    process.start()

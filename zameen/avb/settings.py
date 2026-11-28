@@ -60,11 +60,12 @@ DOWNLOAD_DELAY = 1
 # See https://docs.scrapy.org/en/latest/topics/item-pipeline.html
 ITEM_PIPELINES = {
     "avb.pipelines.ParquetPipeline": 100,
-    "avb.pipelines.SQLitePipeline": 200,
 }
 
-PARQUET_OUTPUT_PATH = "apartments.parquet"
+PARQUET_OUTPUT_DIR = "."
+PARQUET_BATCH_SIZE = 50
 SQLITE_DB_PATH = "avb.db"
+AUTO_EXPORT_SQLITE = True
 
 # Enable and configure the AutoThrottle extension (disabled by default)
 # See https://docs.scrapy.org/en/latest/topics/autothrottle.html
