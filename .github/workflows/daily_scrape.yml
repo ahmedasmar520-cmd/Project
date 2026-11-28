@@ -9,6 +9,8 @@ jobs:
   scrape-california:
     runs-on: ubuntu-latest
     timeout-minutes: 50
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -27,7 +29,42 @@ jobs:
           CLOSESPIDER_TIMEOUT: "2700"
         run: python zameen/avb/spiders/avb.py
 
-      - name: Upload Parquet artifact (90-day retention)
+      - name: Push Parquet file to data branch
+        if: always()
+        run: |
+          shopt -s nullglob
+          files=(zameen/avb_*.parquet)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No parquet files generated; skipping push."
+            exit 0
+          fi
+
+          mkdir -p /tmp/parquet_out
+          cp "${files[@]}" /tmp/parquet_out/
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin data >/dev/null 2>&1; then
+            git fetch origin data
+            git checkout -B data origin/data
+          else
+            git checkout --orphan data
+            git rm -rf . >/dev/null 2>&1 || true
+            git clean -fd
+          fi
+
+          mkdir -p parquet
+          cp /tmp/parquet_out/*.parquet parquet/
+          git add parquet/
+          if git diff --cached --quiet; then
+            echo "No new parquet changes to commit."
+            exit 0
+          fi
+          git commit -m "data: add daily California parquet ($(date -u +%Y-%m-%d))"
+          git push origin data
+
+      - name: Upload Parquet artifact (90-day backup)
         if: always()
         uses: actions/upload-artifact@v4
         with:
