@@ -4,6 +4,8 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
 
 import scrapy
 from scrapy import signals
@@ -15,6 +17,14 @@ class ApartmentSpider(scrapy.Spider):
     name = "avb"
     allowed_domains = ["avaloncommunities.com"]
     start_urls = ["https://www.avaloncommunities.com/apartment-locations/"]
+
+    _FUSION_XPATH = (
+        "//script[@id='fusion-metadata' and "
+        "@type='application/javascript']/text()"
+    )
+    _FUSION_RE = re.compile(
+        r"Fusion\.globalContent=(.*?);Fusion\.globalContentConfig"
+    )
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -33,6 +43,46 @@ class ApartmentSpider(scrapy.Spider):
         )
         return spider
 
+    def _inc_stat(self, key: str, count: int = 1) -> None:
+        """Safely increment a crawler stat even in crawler-less unit tests."""
+        crawler = getattr(self, "crawler", None)
+        if crawler is not None:
+            crawler.stats.inc_value(key, count)
+
+    def _extract_fusion_data(self, response) -> dict[str, Any] | None:
+        """Extract and decode Fusion.globalContent JSON from a response."""
+        script_text = response.xpath(self._FUSION_XPATH).get()
+        if not script_text:
+            return None
+
+        match = self._FUSION_RE.search(script_text)
+        if not match:
+            return None
+
+        try:
+            data = json.loads(match.group(1))
+        except json.JSONDecodeError as exc:
+            self.logger.warning(
+                "Invalid Fusion JSON on %s: %s", response.url, exc
+            )
+            return None
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _normalize_internal_url(
+        response, raw_url: str | None
+    ) -> tuple[str | None, str]:
+        """Resolve a URL and verify it belongs to avaloncommunities.com."""
+        absolute_url = response.urljoin(raw_url or "")
+        if not absolute_url.endswith("/"):
+            absolute_url += "/"
+        host = (urlparse(absolute_url).hostname or "").lower()
+        if host == "avaloncommunities.com" or host.endswith(
+            ".avaloncommunities.com"
+        ):
+            return absolute_url, host
+        return None, absolute_url
+
     def _on_response_received(self, response) -> None:
         """Track download latency for every received response."""
         latency = response.meta.get("download_latency")
@@ -46,6 +96,8 @@ class ApartmentSpider(scrapy.Spider):
         start_time = stats.get("start_time")
         elapsed = stats.get("elapsed_time_seconds")
         if elapsed is None and start_time is not None:
+            if start_time.tzinfo is None:
+                start_time = start_time.replace(tzinfo=timezone.utc)
             elapsed = (
                 datetime.now(timezone.utc) - start_time
             ).total_seconds()
@@ -115,7 +167,7 @@ class ApartmentSpider(scrapy.Spider):
         )
 
     def parse(self, response):
-        """Step 1: Scrape State Links (California only)"""
+        """Step 1: Scrape State Links (California only)."""
         for anchor in response.css("section ul h3 a"):
             href = anchor.attrib.get("href", "")
             label = anchor.css("::text").get("")
@@ -126,70 +178,49 @@ class ApartmentSpider(scrapy.Spider):
                 yield response.follow(href, callback=self.parse_state)
 
     def parse_state(self, response):
-        """Step 2: Scrape Communities from State Page JSON"""
-        script_text = response.xpath(
-            "//script[@id='fusion-metadata' and "
-            "@type='application/javascript']/text()"
-        ).get()
-        if not script_text:
+        """Step 2: Scrape Communities from State Page JSON."""
+        data = self._extract_fusion_data(response)
+        if not data:
             return
 
-        pattern = r"Fusion\.globalContent=(.*?);Fusion\.globalContentConfig"
-        match = re.search(pattern, script_text)
-        if not match:
-            return
-
-        data = json.loads(match.group(1))
         communities = (
-            data.get("communityResults", {})
-            .get("communities", {})
-            .get("items", [])
-        )
+            (data.get("communityResults") or {})
+            .get("communities") or {}
+        ).get("items") or []
 
         for comm in communities:
             comm_url = comm.get("url")
             if not comm_url:
                 continue
 
-            absolute_url = response.urljoin(comm_url)
-            if not absolute_url.endswith("/"):
-                absolute_url += "/"
+            internal_url, dropped_url = self._normalize_internal_url(
+                response, comm_url
+            )
+            if not internal_url:
+                self.logger.warning("External link dropped: %s", dropped_url)
+                continue
 
-            if "avaloncommunities.com" in absolute_url:
-                if hasattr(self, "crawler"):
-                    self.crawler.stats.inc_value("avb/communities_requested")
-                address_info = comm.get("address") or {}
-                yield scrapy.Request(
-                    absolute_url,
-                    callback=self.parse_community,
-                    meta={
-                        "communityName": comm.get("name"),
-                        "city": address_info.get("city"),
-                        "state": address_info.get("state"),
-                        "zipCode": address_info.get("zip"),
-                    },
-                )
-            else:
-                print(f"External link dropped: {absolute_url}")
+            self._inc_stat("avb/communities_requested")
+            address_info = comm.get("address") or {}
+            yield scrapy.Request(
+                internal_url,
+                callback=self.parse_community,
+                meta={
+                    "communityName": comm.get("name"),
+                    "city": address_info.get("city"),
+                    "state": address_info.get("state"),
+                    "zipCode": address_info.get("zip"),
+                },
+            )
 
     def parse_community(self, response):
-        """Step 3: Scrape Apartment Units from Community Page JSON"""
+        """Step 3: Scrape Apartment Units from Community Page JSON."""
+        data = self._extract_fusion_data(response)
+        if not data:
+            return
+
         meta = response.meta
-        script = response.xpath(
-            "//script[@id='fusion-metadata' and "
-            "@type='application/javascript']/text()"
-        ).get()
-        if not script:
-            return
-
-        pattern = r"Fusion\.globalContent=(.*?);Fusion\.globalContentConfig"
-        match = re.search(pattern, script)
-        if not match:
-            return
-
-        data = json.loads(match.group(1))
-        if hasattr(self, "crawler"):
-            self.crawler.stats.inc_value("avb/communities_parsed")
+        self._inc_stat("avb/communities_parsed")
         units = data.get("units") or []
         total_apartments = len(units)
         external_community_id = data.get("communityId")
@@ -203,111 +234,139 @@ class ApartmentSpider(scrapy.Spider):
         rating = rating_info.get("averageRating")
         total_reviews = rating_info.get("totalReviews")
         community_features = ", ".join(
-            [
-                f.get("name")
-                for f in (data.get("features") or [])
-                if f.get("name")
-            ]
+            f.get("name")
+            for f in (data.get("features") or [])
+            if f.get("name")
         )
         pet_policy = (data.get("policies") or {}).get("petPolicy")
+
+        shared_community_meta = {
+            "communityName": meta.get("communityName"),
+            "city": meta.get("city"),
+            "state": meta.get("state"),
+            "zipCode": meta.get("zipCode"),
+            "externalCommunityId": external_community_id,
+            "address": address,
+            "latitude": latitude,
+            "longitude": longitude,
+            "phone": phone,
+            "email": email,
+            "rating": rating,
+            "totalReviews": total_reviews,
+            "communityFeatures": community_features,
+            "petPolicy": pet_policy,
+            "totalApartments": total_apartments,
+        }
 
         for unit in units:
             unit_url = unit.get("url")
             if not unit_url:
                 continue
 
-            absolute_url = response.urljoin(unit_url)
-            if not absolute_url.endswith("/"):
-                absolute_url += "/"
+            internal_url, dropped_url = self._normalize_internal_url(
+                response, unit_url
+            )
+            if not internal_url:
+                self.logger.warning("External unit dropped: %s", dropped_url)
+                continue
 
-            if "avaloncommunities.com" in absolute_url:
-                if hasattr(self, "crawler"):
-                    self.crawler.stats.inc_value("avb/units_requested")
-                yield scrapy.Request(
-                    absolute_url,
-                    callback=self.parse_apartment,
-                    meta={
-                        "communityName": meta.get("communityName"),
-                        "city": meta.get("city"),
-                        "state": meta.get("state"),
-                        "zipCode": meta.get("zipCode"),
-                        "externalCommunityId": external_community_id,
-                        "address": address,
-                        "latitude": latitude,
-                        "longitude": longitude,
-                        "phone": phone,
-                        "email": email,
-                        "rating": rating,
-                        "totalReviews": total_reviews,
-                        "communityFeatures": community_features,
-                        "petPolicy": pet_policy,
-                        "totalApartments": total_apartments,
-                        "externalUnitId": unit.get("unitId"),
-                        "apartmentNumber": unit.get("unitName")
-                        or unit.get("name"),
-                        "floorNumber": unit.get("floorNumber"),
-                        "floorPlanName": (unit.get("floorPlan") or {}).get(
-                            "name"
-                        ),
-                        "unitStatus": unit.get("unitStatus"),
-                        "furnishStatus": unit.get("furnishStatus"),
-                        "availableDate": unit.get("availableDateUnfurnished"),
-                        "virtualTourUrl": (unit.get("virtualTour") or {}).get(
-                            "space"
-                        ),
-                        "bedrooms": unit.get("bedroomNumber"),
-                        "bathrooms": unit.get("bathroomNumber"),
-                        "squareFeet": unit.get("squareFeet"),
-                    },
-                )
-            else:
-                print(f"External unit dropped: {absolute_url}")
+            self._inc_stat("avb/units_requested")
+            floor_number = unit.get("floorNumber")
+            yield scrapy.Request(
+                internal_url,
+                callback=self.parse_apartment,
+                meta={
+                    **shared_community_meta,
+                    "externalUnitId": unit.get("unitId"),
+                    "apartmentNumber": unit.get("unitName")
+                    or unit.get("name"),
+                    "floorNumber": (
+                        str(floor_number)
+                        if floor_number is not None
+                        else None
+                    ),
+                    "floorPlanName": (unit.get("floorPlan") or {}).get("name"),
+                    "unitStatus": unit.get("unitStatus"),
+                    "furnishStatus": unit.get("furnishStatus"),
+                    "availableDate": unit.get("availableDateUnfurnished"),
+                    "virtualTourUrl": (unit.get("virtualTour") or {}).get(
+                        "space"
+                    ),
+                    "bedrooms": unit.get("bedroomNumber"),
+                    "bathrooms": unit.get("bathroomNumber"),
+                    "squareFeet": unit.get("squareFeet"),
+                },
+            )
 
     def parse_apartment(self, response):
-        """Step 4: Unpack Pricing Matrix and Unit Details"""
+        """Step 4: Unpack Pricing Matrix and Unit Details."""
+        data = self._extract_fusion_data(response)
+        if not data:
+            return
+
         meta = response.meta
-        script = response.xpath(
-            "//script[@id='fusion-metadata' and "
-            "@type='application/javascript']/text()"
-        ).get()
-        if not script:
-            return
-
-        pattern = r"Fusion\.globalContent=(.*?);Fusion\.globalContentConfig"
-        match = re.search(pattern, script)
-        if not match:
-            return
-
-        data = json.loads(match.group(1))
-
-        unit_features = data.get("unitFeatures", [])
+        unit_features = data.get("unitFeatures") or []
         amenities = ", ".join(
-            [f.get("name") for f in unit_features if f.get("name")]
+            f.get("name") for f in unit_features if f.get("name")
         )
 
-        promotions = data.get("promotions", [])
+        promotions = data.get("promotions") or []
         promo_text = (
             ", ".join(
-                [
-                    p.get("promotionTitle")
-                    for p in promotions
-                    if p.get("promotionTitle")
-                ]
+                p.get("promotionTitle")
+                for p in promotions
+                if p.get("promotionTitle")
             )
-            if promotions
-            else "None"
+            or "None"
         )
 
-        unit_data = data.get("unit", {})
-        pricing_matrix = unit_data.get("unitRentPrice", {}).get(
-            "pricesPerMoveinDate", []
-        )
+        base_item = {
+            "externalCommunityId": meta.get("externalCommunityId"),
+            "communityName": meta.get("communityName"),
+            "address": meta.get("address"),
+            "city": meta.get("city"),
+            "state": meta.get("state"),
+            "zipCode": meta.get("zipCode"),
+            "latitude": meta.get("latitude"),
+            "longitude": meta.get("longitude"),
+            "phone": meta.get("phone"),
+            "email": meta.get("email"),
+            "rating": meta.get("rating"),
+            "totalReviews": meta.get("totalReviews"),
+            "communityFeatures": meta.get("communityFeatures"),
+            "petPolicy": meta.get("petPolicy"),
+            "totalApartments": meta.get("totalApartments"),
+            "externalUnitId": meta.get("externalUnitId"),
+            "apartmentNumber": meta.get("apartmentNumber"),
+            "floorNumber": meta.get("floorNumber"),
+            "floorPlanName": meta.get("floorPlanName"),
+            "unitStatus": meta.get("unitStatus"),
+            "furnishStatus": meta.get("furnishStatus"),
+            "availableDate": meta.get("availableDate"),
+            "virtualTourUrl": meta.get("virtualTourUrl"),
+            "bedrooms": meta.get("bedrooms"),
+            "bathrooms": meta.get("bathrooms"),
+            "squareFeet": meta.get("squareFeet"),
+            "amenities": amenities,
+            "apartmentUrl": response.url,
+            "activePromotions": promo_text,
+        }
+
+        unit_data = data.get("unit") or {}
+        pricing_matrix = (
+            unit_data.get("unitRentPrice") or {}
+        ).get("pricesPerMoveinDate") or []
 
         for date_entry in pricing_matrix:
             move_in_date = date_entry.get("moveInDate")
-            terms_dict = date_entry.get("pricesPerTerms", {})
+            terms_dict = date_entry.get("pricesPerTerms") or {}
 
             for term_months, price_details in terms_dict.items():
+                try:
+                    lease_term = int(term_months)
+                except (TypeError, ValueError):
+                    continue
+
                 base_price = price_details.get("price")
                 net_price = price_details.get("netEffectivePrice")
                 total_price = price_details.get("totalPrice")
@@ -318,43 +377,15 @@ class ApartmentSpider(scrapy.Spider):
                     discount = base_price - net_price
 
                 yield {
-                    "externalCommunityId": meta.get("externalCommunityId"),
-                    "communityName": meta.get("communityName"),
-                    "address": meta.get("address"),
-                    "city": meta.get("city"),
-                    "state": meta.get("state"),
-                    "zipCode": meta.get("zipCode"),
-                    "latitude": meta.get("latitude"),
-                    "longitude": meta.get("longitude"),
-                    "phone": meta.get("phone"),
-                    "email": meta.get("email"),
-                    "rating": meta.get("rating"),
-                    "totalReviews": meta.get("totalReviews"),
-                    "communityFeatures": meta.get("communityFeatures"),
-                    "petPolicy": meta.get("petPolicy"),
-                    "totalApartments": meta.get("totalApartments"),
-                    "externalUnitId": meta.get("externalUnitId"),
-                    "apartmentNumber": meta.get("apartmentNumber"),
-                    "floorNumber": meta.get("floorNumber"),
-                    "floorPlanName": meta.get("floorPlanName"),
-                    "unitStatus": meta.get("unitStatus"),
-                    "furnishStatus": meta.get("furnishStatus"),
-                    "availableDate": meta.get("availableDate"),
-                    "virtualTourUrl": meta.get("virtualTourUrl"),
-                    "bedrooms": meta.get("bedrooms"),
-                    "bathrooms": meta.get("bathrooms"),
-                    "squareFeet": meta.get("squareFeet"),
-                    "amenities": amenities,
-                    "apartmentUrl": response.url,
+                    **base_item,
                     "moveInDate": move_in_date,
-                    "leaseTermMonths": int(term_months),
+                    "leaseTermMonths": lease_term,
                     "baseRent": base_price,
                     "discountAmount": discount,
                     "netEffectiveRent": net_price,
                     "totalMonthlyPrice": total_price,
                     "furnishedRent": furnished_price,
                     "isFurnishedAvailable": bool(furnished_price),
-                    "activePromotions": promo_text,
                 }
 
 

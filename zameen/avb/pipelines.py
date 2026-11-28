@@ -7,31 +7,69 @@ import atexit
 import os
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 from itemadapter import ItemAdapter
 from sqlalchemy.orm import Session
 
-from avb.models import (
-    get_engine,
-    init_db,
-    insert_apartment_price,
-    upsert_apartment,
-    upsert_community,
-)
+from avb.models import SQLiteItemWriter, get_engine, init_db
 from avb.to_sql import load_parquet_to_sqlite
+
+AVB_PARQUET_SCHEMA = pa.schema(
+    [
+        ("externalCommunityId", pa.string()),
+        ("communityName", pa.string()),
+        ("address", pa.string()),
+        ("city", pa.string()),
+        ("state", pa.string()),
+        ("zipCode", pa.string()),
+        ("latitude", pa.float64()),
+        ("longitude", pa.float64()),
+        ("phone", pa.string()),
+        ("email", pa.string()),
+        ("rating", pa.float64()),
+        ("totalReviews", pa.int64()),
+        ("communityFeatures", pa.string()),
+        ("petPolicy", pa.string()),
+        ("totalApartments", pa.int64()),
+        ("externalUnitId", pa.string()),
+        ("apartmentNumber", pa.string()),
+        ("floorNumber", pa.string()),
+        ("floorPlanName", pa.string()),
+        ("unitStatus", pa.string()),
+        ("furnishStatus", pa.string()),
+        ("availableDate", pa.string()),
+        ("virtualTourUrl", pa.string()),
+        ("bedrooms", pa.int64()),
+        ("bathrooms", pa.float64()),
+        ("squareFeet", pa.int64()),
+        ("amenities", pa.string()),
+        ("apartmentUrl", pa.string()),
+        ("moveInDate", pa.string()),
+        ("leaseTermMonths", pa.int64()),
+        ("baseRent", pa.float64()),
+        ("discountAmount", pa.float64()),
+        ("netEffectiveRent", pa.float64()),
+        ("totalMonthlyPrice", pa.float64()),
+        ("furnishedRent", pa.float64()),
+        ("isFurnishedAvailable", pa.bool_()),
+        ("activePromotions", pa.string()),
+    ]
+)
+_AVB_FIELD_NAMES = frozenset(AVB_PARQUET_SCHEMA.names)
 
 
 class ParquetPipeline:
-    """Write scraped items to Zstd-9 Parquet and export to SQLite3 on stop."""
+    """Stream items to Zstd-9 Parquet and optionally export to SQLite3."""
 
     def __init__(
         self,
         output_path: str | None = None,
         output_dir: str = ".",
         db_path: str = "avb.db",
-        batch_size: int = 50,
+        batch_size: int = 500,
         auto_export_sqlite: bool = True,
         crawler=None,
     ) -> None:
@@ -42,8 +80,11 @@ class ParquetPipeline:
         self.batch_size = max(1, batch_size)
         self.auto_export_sqlite = auto_export_sqlite
         self.crawler = crawler
-        self.items: list[dict] = []
-        self._flushed_count = 0
+        self.items: list[dict[str, Any]] = []
+        self._tmp_path: Path | None = None
+        self._writer: pq.ParquetWriter | None = None
+        self._schema: pa.Schema | None = None
+        self._finalized = False
         self._exported = False
 
     @classmethod
@@ -53,7 +94,7 @@ class ParquetPipeline:
             output_path=crawler.settings.get("PARQUET_OUTPUT_PATH"),
             output_dir=crawler.settings.get("PARQUET_OUTPUT_DIR", "."),
             db_path=crawler.settings.get("SQLITE_DB_PATH", "avb.db"),
-            batch_size=crawler.settings.getint("PARQUET_BATCH_SIZE", 50),
+            batch_size=crawler.settings.getint("PARQUET_BATCH_SIZE", 500),
             auto_export_sqlite=crawler.settings.getbool(
                 "AUTO_EXPORT_SQLITE", True
             ),
@@ -63,7 +104,9 @@ class ParquetPipeline:
     def open_spider(self) -> None:
         """Initialize timestamped Parquet path and register exit fallback."""
         self.items = []
-        self._flushed_count = 0
+        self._writer = None
+        self._schema = None
+        self._finalized = False
         self._exported = False
         if self._explicit_output_path:
             self.output_path = Path(self._explicit_output_path)
@@ -78,27 +121,47 @@ class ParquetPipeline:
                 self.output_dir / f"{spider_name}_{timestamp}.parquet"
             )
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        self._tmp_path = self.output_path.with_suffix(".parquet.tmp")
         atexit.register(self._finalize_on_exit)
 
-    def _flush(self) -> None:
-        """Atomically write buffered items to a valid Parquet file."""
-        if not self.items or len(self.items) == self._flushed_count:
+    def _flush_batch(self) -> None:
+        """Write buffered items as a Parquet row group and free memory."""
+        if not self.items or self._tmp_path is None:
             return
 
-        tmp_path = self.output_path.with_suffix(".parquet.tmp")
-        table = pa.Table.from_pylist(self.items)
-        pq.write_table(
-            table,
-            tmp_path,
-            compression="zstd",
-            compression_level=9,
-        )
-        os.replace(tmp_path, self.output_path)
-        self._flushed_count = len(self.items)
+        if self._schema is None:
+            if set(self.items[0].keys()).issubset(_AVB_FIELD_NAMES):
+                self._schema = AVB_PARQUET_SCHEMA
+            else:
+                self._schema = pa.Table.from_pylist(self.items).schema
+
+        table = pa.Table.from_pylist(self.items, schema=self._schema)
+        if self._writer is None:
+            self._writer = pq.ParquetWriter(
+                self._tmp_path,
+                self._schema,
+                compression="zstd",
+                compression_level=9,
+            )
+        self._writer.write_table(table)
+        self.items.clear()
 
     def _finalize_on_exit(self) -> None:
-        """Flush Parquet and load into SQLite3 if stopped unexpectedly."""
-        self._flush()
+        """Flush buffered rows, close ParquetWriter atomically, and export."""
+        if self._finalized:
+            return
+        self._finalized = True
+
+        try:
+            self._flush_batch()
+        finally:
+            if self._writer is not None:
+                self._writer.close()
+                self._writer = None
+
+        if self._tmp_path is not None and self._tmp_path.exists():
+            os.replace(self._tmp_path, self.output_path)
+
         if (
             self.auto_export_sqlite
             and not self._exported
@@ -111,11 +174,10 @@ class ParquetPipeline:
             self._exported = True
 
     def process_item(self, item):
-        """Buffer each item and flush periodically for crash safety."""
+        """Buffer each item and stream a Parquet row group at batch_size."""
         self.items.append(ItemAdapter(item).asdict())
-        self._exported = False
-        if len(self.items) - self._flushed_count >= self.batch_size:
-            self._flush()
+        if len(self.items) >= self.batch_size:
+            self._flush_batch()
         return item
 
     def close_spider(self) -> None:
@@ -127,11 +189,12 @@ class ParquetPipeline:
 class SQLitePipeline:
     """Persist scraped items directly into the 3NF SQLite3 database."""
 
-    def __init__(self, db_path: str = "avb.db") -> None:
+    def __init__(self, db_path: str = "avb.db", batch_size: int = 100) -> None:
         self.db_path = db_path
+        self.batch_size = max(1, batch_size)
         self.engine = None
         self.session: Session | None = None
-        self._pending = 0
+        self.writer: SQLiteItemWriter | None = None
 
     @classmethod
     def from_crawler(cls, crawler):
@@ -146,90 +209,25 @@ class SQLitePipeline:
         self.engine = get_engine(self.db_path)
         init_db(self.engine)
         self.session = Session(self.engine)
-        self._pending = 0
+        self.writer = SQLiteItemWriter(
+            self.session, batch_size=self.batch_size
+        )
 
     def process_item(self, item):
-        """Upsert community and apartment, and insert price snapshot."""
-        data = ItemAdapter(item).asdict()
-        assert self.session is not None
-
-        community_id = upsert_community(
-            self.session,
-            {
-                "externalCommunityId": data.get("externalCommunityId"),
-                "communityName": data.get("communityName"),
-                "address": data.get("address"),
-                "city": data.get("city"),
-                "state": data.get("state"),
-                "zipCode": data.get("zipCode"),
-                "latitude": data.get("latitude"),
-                "longitude": data.get("longitude"),
-                "phone": data.get("phone"),
-                "email": data.get("email"),
-                "rating": data.get("rating"),
-                "totalReviews": data.get("totalReviews"),
-                "communityFeatures": data.get("communityFeatures"),
-                "petPolicy": data.get("petPolicy"),
-                "totalApartments": data.get("totalApartments"),
-            },
-        )
-
-        apartment_id = upsert_apartment(
-            self.session,
-            {
-                "communityId": community_id,
-                "externalUnitId": data.get("externalUnitId"),
-                "apartmentNumber": data.get("apartmentNumber"),
-                "floorNumber": data.get("floorNumber"),
-                "floorPlanName": data.get("floorPlanName"),
-                "unitStatus": data.get("unitStatus"),
-                "furnishStatus": data.get("furnishStatus"),
-                "availableDate": data.get("availableDate"),
-                "virtualTourUrl": data.get("virtualTourUrl"),
-                "bedrooms": data.get("bedrooms"),
-                "bathrooms": data.get("bathrooms"),
-                "squareFeet": data.get("squareFeet"),
-                "amenities": data.get("amenities"),
-                "apartmentUrl": data.get("apartmentUrl"),
-            },
-        )
-
-        insert_apartment_price(
-            self.session,
-            {
-                "apartmentId": apartment_id,
-                "moveInDate": data.get("moveInDate"),
-                "leaseTermMonths": data.get("leaseTermMonths"),
-                "baseRent": data.get("baseRent"),
-                "discountAmount": data.get("discountAmount"),
-                "netEffectiveRent": data.get("netEffectiveRent"),
-                "totalMonthlyPrice": data.get("totalMonthlyPrice"),
-                "furnishedRent": data.get("furnishedRent"),
-                "isFurnishedAvailable": bool(
-                    data.get("isFurnishedAvailable", False)
-                ),
-                "activePromotions": data.get("activePromotions"),
-            },
-        )
-
-        self._pending += 1
-        if self._pending >= 100:
-            self.session.commit()
-            self._pending = 0
-
+        """Upsert community and apartment, and buffer price snapshot."""
+        if self.writer is None:
+            raise RuntimeError("SQLitePipeline is not initialized.")
+        self.writer.add_item(ItemAdapter(item).asdict())
         return item
 
     def close_spider(self) -> None:
-        """Commit remaining transactions and dispose engine."""
+        """Flush remaining transactions and dispose engine."""
+        if self.writer is not None:
+            self.writer.flush()
+            self.writer = None
         if self.session is not None:
-            self.session.commit()
             self.session.close()
+            self.session = None
         if self.engine is not None:
             self.engine.dispose()
-
-
-class AvbPipeline:
-    """Default pass-through pipeline."""
-
-    def process_item(self, item):
-        return item
+            self.engine = None
