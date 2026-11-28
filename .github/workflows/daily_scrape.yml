@@ -1,0 +1,37 @@
+name: Daily California AVB Scrape
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+jobs:
+  scrape-california:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install scraper dependencies
+        run: pip install --no-cache-dir scrapy pyarrow itemadapter sqlalchemy
+
+      - name: Run California AVB spider (Parquet only)
+        env:
+          CLOSESPIDER_TIMEOUT: "2700"
+        run: python zameen/avb/spiders/avb.py
+
+      - name: Upload Parquet artifact (90-day retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: avb-california-parquet-${{ github.run_number }}
+          path: zameen/avb_*.parquet
+          retention-days: 90
+          if-no-files-found: warn

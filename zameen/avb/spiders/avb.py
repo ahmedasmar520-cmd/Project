@@ -15,10 +15,15 @@ class ApartmentSpider(scrapy.Spider):
     start_urls = ["https://www.avaloncommunities.com/apartment-locations/"]
 
     def parse(self, response):
-        """Step 1: Scrape State Links"""
-        links = response.css("section ul h3 a::attr('href')").getall()
-        for link in links:
-            yield response.follow(link, callback=self.parse_state)
+        """Step 1: Scrape State Links (California only)"""
+        for anchor in response.css("section ul h3 a"):
+            href = anchor.attrib.get("href", "")
+            label = anchor.css("::text").get("")
+            if (
+                "california" in href.lower()
+                or "california" in label.lower()
+            ):
+                yield response.follow(href, callback=self.parse_state)
 
     def parse_state(self, response):
         """Step 2: Scrape Communities from State Page JSON"""
@@ -258,7 +263,9 @@ if __name__ == "__main__":
     os.environ.setdefault("SCRAPY_SETTINGS_MODULE", "avb.settings")
 
     settings = get_project_settings()
-    settings.set("CLOSESPIDER_TIMEOUT", 300)
+    timeout = int(os.getenv("CLOSESPIDER_TIMEOUT", "0"))
+    if timeout > 0:
+        settings.set("CLOSESPIDER_TIMEOUT", timeout)
     process = CrawlerProcess(settings)
     process.crawl(ApartmentSpider)
     process.start()
