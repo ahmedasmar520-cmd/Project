@@ -8,7 +8,7 @@ on:
 jobs:
   scrape-california:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 360
     permissions:
       contents: write
 
@@ -25,8 +25,6 @@ jobs:
         run: pip install --no-cache-dir scrapy pyarrow itemadapter sqlalchemy
 
       - name: Run California AVB spider (Parquet only)
-        env:
-          CLOSESPIDER_TIMEOUT: "2700"
         run: python zameen/avb/spiders/avb.py
 
       - name: Push Parquet file to data branch
