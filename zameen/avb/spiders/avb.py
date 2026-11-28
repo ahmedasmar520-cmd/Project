@@ -2,9 +2,11 @@ import json
 import os
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import scrapy
+from scrapy import signals
 
 
 class ApartmentSpider(scrapy.Spider):
@@ -13,6 +15,104 @@ class ApartmentSpider(scrapy.Spider):
     name = "avb"
     allowed_domains = ["avaloncommunities.com"]
     start_urls = ["https://www.avaloncommunities.com/apartment-locations/"]
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._latency_sum = 0.0
+        self._latency_count = 0
+
+    @classmethod
+    def from_crawler(cls, crawler, *args, **kwargs):
+        """Connect response and spider_closed signals for summary stats."""
+        spider = super().from_crawler(crawler, *args, **kwargs)
+        crawler.signals.connect(
+            spider._on_response_received, signal=signals.response_received
+        )
+        crawler.signals.connect(
+            spider._on_spider_closed, signal=signals.spider_closed
+        )
+        return spider
+
+    def _on_response_received(self, response) -> None:
+        """Track download latency for every received response."""
+        latency = response.meta.get("download_latency")
+        if latency is not None:
+            self._latency_sum += float(latency)
+            self._latency_count += 1
+
+    def _on_spider_closed(self, reason: str) -> None:
+        """Log a clean end-of-crawl summary at INFO level."""
+        stats = self.crawler.stats.get_stats()
+        start_time = stats.get("start_time")
+        elapsed = stats.get("elapsed_time_seconds")
+        if elapsed is None and start_time is not None:
+            elapsed = (
+                datetime.now(timezone.utc) - start_time
+            ).total_seconds()
+        elapsed = float(elapsed or 0.0)
+        mins, secs = divmod(int(elapsed), 60)
+        hours, mins = divmod(mins, 60)
+
+        avg_latency = (
+            self._latency_sum / self._latency_count
+            if self._latency_count
+            else 0.0
+        )
+
+        status_prefix = "downloader/response_status_count/"
+        status_counts = {
+            key.removeprefix(status_prefix): val
+            for key, val in sorted(stats.items())
+            if key.startswith(status_prefix)
+        }
+        status_summary = ", ".join(
+            f"{code}: {count}" for code, count in status_counts.items()
+        ) or "none"
+
+        req_count = stats.get("downloader/request_count", 0)
+        resp_count = stats.get("downloader/response_count", 0)
+        ok_200 = status_counts.get("200", 0)
+        not_found_404 = status_counts.get("404", 0)
+        exc_count = stats.get("downloader/exception_count", 0)
+        comm_req = stats.get("avb/communities_requested", 0)
+        comm_parsed = stats.get("avb/communities_parsed", 0)
+        units_req = stats.get("avb/units_requested", 0)
+        items_scraped = stats.get("item_scraped_count", 0)
+
+        self.logger.info(
+            "\n"
+            "================ AVB CRAWL SUMMARY ================\n"
+            "Finish reason        : %s\n"
+            "Total runtime        : %02dh %02dm %02ds (%.1fs)\n"
+            "Requests made        : %s\n"
+            "Links crawled (resp) : %s\n"
+            "Good responses (200) : %s\n"
+            "Not existing (404)   : %s\n"
+            "Failed / exceptions  : %s\n"
+            "Status breakdown     : %s\n"
+            "Avg response time    : %.3fs (%d responses)\n"
+            "Communities requested: %s (parsed: %s)\n"
+            "Units requested      : %s\n"
+            "Items scraped        : %s\n"
+            "===================================================",
+            reason,
+            hours,
+            mins,
+            secs,
+            elapsed,
+            req_count,
+            resp_count,
+            ok_200,
+            not_found_404,
+            exc_count,
+            status_summary,
+            avg_latency,
+            self._latency_count,
+            comm_req,
+            comm_parsed,
+            units_req,
+            items_scraped,
+        )
 
     def parse(self, response):
         """Step 1: Scrape State Links (California only)"""
@@ -56,6 +156,8 @@ class ApartmentSpider(scrapy.Spider):
                 absolute_url += "/"
 
             if "avaloncommunities.com" in absolute_url:
+                if hasattr(self, "crawler"):
+                    self.crawler.stats.inc_value("avb/communities_requested")
                 address_info = comm.get("address") or {}
                 yield scrapy.Request(
                     absolute_url,
@@ -86,6 +188,8 @@ class ApartmentSpider(scrapy.Spider):
             return
 
         data = json.loads(match.group(1))
+        if hasattr(self, "crawler"):
+            self.crawler.stats.inc_value("avb/communities_parsed")
         units = data.get("units") or []
         total_apartments = len(units)
         external_community_id = data.get("communityId")
@@ -117,6 +221,8 @@ class ApartmentSpider(scrapy.Spider):
                 absolute_url += "/"
 
             if "avaloncommunities.com" in absolute_url:
+                if hasattr(self, "crawler"):
+                    self.crawler.stats.inc_value("avb/units_requested")
                 yield scrapy.Request(
                     absolute_url,
                     callback=self.parse_apartment,
