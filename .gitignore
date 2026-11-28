@@ -2,9 +2,16 @@
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
 
 # Virtual environments
 scraping/
@@ -12,22 +19,29 @@ venv/
 .venv/
 env/
 
-# Scrapy cache & generated outputs
+# Scrapy cache, config & generated outputs
 .scrapy/
 httpcache/
+*.cfg
 *.parquet
 *.db
 *.sqlite
 *.sqlite3
 *.csv
 *.json
+*.log
 
 # Environment variables
 .env
 .env.*
 
-# IDE & OS files
+# Temp, backup, IDE & OS files
+*.tmp
+*.bak
+*.swp
+*~
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+desktop.ini
