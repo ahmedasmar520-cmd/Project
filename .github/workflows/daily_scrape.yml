@@ -2,8 +2,8 @@ name: Daily California AVB Scrape
 
 on:
   schedule:
-    # 08:23 UTC = 12:23 AM PST / 1:23 AM PDT (California) = 1:23 PM PKT (off-peak minute)
-    - cron: "23 8 * * *"
+    # 08:23 UTC every 2nd day (*/2) = 12:23 AM PST / 1:23 AM PDT (California) = 1:23 PM PKT
+    - cron: "23 8 */2 * *"
   workflow_dispatch:
 
 jobs:
@@ -27,15 +27,6 @@ jobs:
 
       - name: Run California AVB spider (Parquet only)
         run: python zameen/avb/spiders/avb.py
-
-      - name: Upload Parquet artifact (90-day backup)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: avb-california-parquet-${{ github.run_number }}
-          path: zameen/avb_*.parquet
-          retention-days: 90
-          if-no-files-found: warn
 
       - name: Push Parquet file to data branch
         if: always()

@@ -18,4 +18,4 @@
      - **`apartments`**: Unit details linked to `communities` via foreign key (upserted on conflict, tracks `createdDate` and `updatedDate`).
      - **`apartment_prices`**: Insert-only lease pricing snapshots linked to `apartments` via foreign key (`createdDate`).
 4. **Automated GitHub Actions Workflow ([daily_scrape.yml](.github/workflows/daily_scrape.yml)):**
-   - Runs daily on schedule (`23 8 * * *` UTC — 12:23 AM PST / 1:23 AM PDT in California, 1:23 PM PKT), uploads the Parquet file as a 90-day workflow artifact backup, and commits/pushes it to the `data` branch.
+   - Runs every 2nd day on schedule (`23 8 */2 * *` UTC — 12:23 AM PST / 1:23 AM PDT in California, 1:23 PM PKT) and commits/pushes the Parquet file directly to the `data` branch.
