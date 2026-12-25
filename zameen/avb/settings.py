@@ -26,15 +26,15 @@ USER_AGENT = (
 ROBOTSTXT_OBEY = True
 
 # Concurrency and throttling settings
-#CONCURRENT_REQUESTS = 16
-CONCURRENT_REQUESTS_PER_DOMAIN = 1
-DOWNLOAD_DELAY = 2
+CONCURRENT_REQUESTS = 6
+CONCURRENT_REQUESTS_PER_DOMAIN = 6
+DOWNLOAD_DELAY = 0.5
 RANDOMIZE_DOWNLOAD_DELAY = True
 
 # Retry politely on rate limits and transient errors
 RETRY_ENABLED = True
-RETRY_TIMES = 3
-RETRY_HTTP_CODES = [429, 500, 502, 503, 504, 522, 524, 408]
+RETRY_TIMES = 5
+RETRY_HTTP_CODES = [429, 500, 502, 503, 504, 522, 524, 408, 403]
 
 # Disable cookies (enabled by default)
 #COOKIES_ENABLED = False
@@ -58,9 +58,11 @@ DEFAULT_REQUEST_HEADERS = {
 
 # Enable or disable downloader middlewares
 # See https://docs.scrapy.org/en/latest/topics/downloader-middleware.html
-#DOWNLOADER_MIDDLEWARES = {
-#    "avb.middlewares.AvbDownloaderMiddleware": 543,
-#}
+DOWNLOADER_MIDDLEWARES = {
+    "avb.middlewares.RandomUserAgentMiddleware": 400,
+    "avb.middlewares.RefererMiddleware": 500,
+    "avb.middlewares.AntiBlockingMiddleware": 600,
+}
 
 # Enable or disable extensions
 # See https://docs.scrapy.org/en/latest/topics/extensions.html
@@ -83,12 +85,12 @@ AUTO_EXPORT_SQLITE = False
 # See https://docs.scrapy.org/en/latest/topics/autothrottle.html
 AUTOTHROTTLE_ENABLED = True
 # The initial download delay
-AUTOTHROTTLE_START_DELAY = 2
+AUTOTHROTTLE_START_DELAY = 0.5
 # The maximum download delay to be set in case of high latencies
-AUTOTHROTTLE_MAX_DELAY = 30
+AUTOTHROTTLE_MAX_DELAY = 5
 # The average number of requests Scrapy should be sending in parallel to
 # each remote server
-AUTOTHROTTLE_TARGET_CONCURRENCY = 1.0
+AUTOTHROTTLE_TARGET_CONCURRENCY = 6.0
 # Enable showing throttling stats for every response received:
 AUTOTHROTTLE_DEBUG = False
 

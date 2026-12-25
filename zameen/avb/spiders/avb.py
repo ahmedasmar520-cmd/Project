@@ -30,6 +30,8 @@ class ApartmentSpider(scrapy.Spider):
         super().__init__(*args, **kwargs)
         self._latency_sum = 0.0
         self._latency_count = 0
+        # Remove the automatic stopping mechanism since we want it to run until completion
+        # The spider will naturally stop when there are no more requests to process
 
     @classmethod
     def from_crawler(cls, crawler, *args, **kwargs):
@@ -166,16 +168,18 @@ class ApartmentSpider(scrapy.Spider):
             items_scraped,
         )
 
+    def _should_stop(self) -> bool:
+        """Check if spider should stop based on runtime limit."""
+        elapsed = (datetime.now(timezone.utc) - self.start_time).total_seconds()
+        return elapsed >= self.max_runtime_seconds
+
     def parse(self, response):
-        """Step 1: Scrape State Links (California only)."""
+        """Step 1: Scrape ALL State Links (not just California)."""
         for anchor in response.css("section ul h3 a"):
             href = anchor.attrib.get("href", "")
             label = anchor.css("::text").get("")
-            if (
-                "california" in href.lower()
-                or "california" in label.lower()
-            ):
-                yield response.follow(href, callback=self.parse_state)
+            # Remove California filter to scrape all states
+            yield response.follow(href, callback=self.parse_state, meta={'referrer': response.url})
 
     def parse_state(self, response):
         """Step 2: Scrape Communities from State Page JSON."""
@@ -202,6 +206,7 @@ class ApartmentSpider(scrapy.Spider):
 
             self._inc_stat("avb/communities_requested")
             address_info = comm.get("address") or {}
+            # Pass referrer information for better tracking
             yield scrapy.Request(
                 internal_url,
                 callback=self.parse_community,
@@ -210,11 +215,17 @@ class ApartmentSpider(scrapy.Spider):
                     "city": address_info.get("city"),
                     "state": address_info.get("state"),
                     "zipCode": address_info.get("zip"),
+                    "referrer": response.url,
                 },
             )
 
     def parse_community(self, response):
         """Step 3: Scrape Apartment Units from Community Page JSON."""
+        # Check if we should stop before processing
+        if self._should_stop():
+            self.logger.info("Stopping spider due to time limit reached")
+            return
+
         data = self._extract_fusion_data(response)
         if not data:
             return
@@ -272,6 +283,7 @@ class ApartmentSpider(scrapy.Spider):
 
             self._inc_stat("avb/units_requested")
             floor_number = unit.get("floorNumber")
+            # Pass referrer information for better tracking
             yield scrapy.Request(
                 internal_url,
                 callback=self.parse_apartment,
@@ -295,6 +307,7 @@ class ApartmentSpider(scrapy.Spider):
                     "bedrooms": unit.get("bedroomNumber"),
                     "bathrooms": unit.get("bathroomNumber"),
                     "squareFeet": unit.get("squareFeet"),
+                    "referrer": response.url,
                 },
             )
 

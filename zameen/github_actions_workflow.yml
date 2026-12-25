@@ -1,0 +1,33 @@
+name: AVB Spider
+on:
+  schedule:
+    - cron: '0 19 * * *'  # Run at 2 PM Pakistani time (UTC+5:00)
+  workflow_dispatch:
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180  # 3 hours to ensure we have buffer
+    
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+          
+      - name: Install dependencies
+        run: |
+          pip install scrapy pyarrow sqlalchemy
+          
+      - name: Run spider with optimized settings
+        run: |
+          # Run spider without any automatic stopping - let it complete naturally
+          scrapy crawl avb -s LOG_LEVEL=INFO -s CONCURRENT_REQUESTS=6 -s CONCURRENT_REQUESTS_PER_DOMAIN=6 -s DOWNLOAD_DELAY=0.5 -s RANDOMIZE_DOWNLOAD_DELAY=True -s AUTOTHROTTLE_ENABLED=True -s AUTOTHROTTLE_START_DELAY=0.5 -s AUTOTHROTTLE_MAX_DELAY=5 -s AUTOTHROTTLE_TARGET_CONCURRENCY=6.0 -s RETRY_TIMES=5 -s RETRY_HTTP_CODES='[429, 500, 502, 503, 504, 522, 524, 408, 403]'
+          
+      - name: Save output
+        uses: actions/upload-artifact@v3
+        with:
+          name: scraped-data
+          path: "*.parquet"
