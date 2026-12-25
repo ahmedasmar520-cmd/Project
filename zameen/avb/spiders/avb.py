@@ -168,11 +168,6 @@ class ApartmentSpider(scrapy.Spider):
             items_scraped,
         )
 
-    def _should_stop(self) -> bool:
-        """Check if spider should stop based on runtime limit."""
-        elapsed = (datetime.now(timezone.utc) - self.start_time).total_seconds()
-        return elapsed >= self.max_runtime_seconds
-
     def parse(self, response):
         """Step 1: Scrape ALL State Links (not just California)."""
         for anchor in response.css("section ul h3 a"):
@@ -221,11 +216,6 @@ class ApartmentSpider(scrapy.Spider):
 
     def parse_community(self, response):
         """Step 3: Scrape Apartment Units from Community Page JSON."""
-        # Check if we should stop before processing
-        if self._should_stop():
-            self.logger.info("Stopping spider due to time limit reached")
-            return
-
         data = self._extract_fusion_data(response)
         if not data:
             return
